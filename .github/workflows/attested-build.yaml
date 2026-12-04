@@ -47,6 +47,19 @@ on:
         required: false
         type: string
         default: ""
+      release-assets:
+        description:
+          Optional files to publish with the release, one entry per line. Paths and globs are relative to the
+          build workspace. A bare path or glob publishes every match as a release asset of its own, next to
+          the ZIP. The form `name.zip=glob [glob…]` groups its matches into one ZIP and publishes that ZIP.
+          The sign job attests every asset like the ZIP, and the deploy job publishes every asset.
+          Use this for build output that does not belong in the release ZIP. One use is the debug symbols of
+          a DLL, for example `build\Release\MyDll.pdb`.
+          The build fails if a path matches no file, if two assets share a name, or if a path names a
+          directory.
+        required: false
+        type: string
+        default: ""
       install-dbpf-cli:
         description: Whether to install [DBPF CLI tools](https://github.com/memo33/dbpf-grep) for creating or manipulating dat files.
         type: boolean
@@ -81,6 +94,9 @@ on:
       attestation-url:
         description: URL of the attestation for the artifact
         value: ${{ jobs.sign.outputs.attestation-url }}
+      release-assets-artifact-id:
+        description: ID of the artifact that carries the files of release-assets; empty when release-assets is empty
+        value: ${{ jobs.build.outputs.assets-artifact-id }}
 
 
 jobs:
@@ -91,6 +107,9 @@ jobs:
     outputs:
       unsigned-artifact-id: ${{ steps.upload.outputs.artifact-id }}
       unsigned-artifact-sha256: ${{ steps.zip.outputs.sha256 }}
+      assets-artifact-id: ${{ steps.upload-assets.outputs.artifact-id }}
+      assets-artifact-name: ${{ steps.assets.outputs.artifact_name }}
+      assets-sha256: ${{ steps.assets.outputs.sha256 }}
 
     steps:
       - name: Require a standard GitHub-hosted runner
@@ -230,6 +249,114 @@ jobs:
           retention-days: 14
           archive: false
 
+      - name: Collect release assets
+        if: ${{ inputs.release-assets != '' }}
+        id: assets
+        shell: bash
+        env:
+          RELEASE_ASSETS: ${{ inputs.release-assets }}
+          SOURCE_DATE_EPOCH: ${{ steps.source-date.outputs.source_date_epoch }}
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        run: |
+          ASSETS_ARTIFACT_NAME="${ARTIFACT_NAME%.zip}-assets.zip"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            ASSET_ROOT="${RUNNER_TEMP}\\release-assets-${{ github.run_id }}"
+            ASSETS_ZIP="${RUNNER_TEMP}\\$ASSETS_ARTIFACT_NAME"
+            SEP="\\"
+          else
+            ASSET_ROOT="${RUNNER_TEMP}/release-assets-${{ github.run_id }}"
+            ASSETS_ZIP="${RUNNER_TEMP}/$ASSETS_ARTIFACT_NAME"
+            SEP="/"
+          fi
+          rm -rf "$ASSET_ROOT" "$ASSETS_ZIP"
+          mkdir -p "$ASSET_ROOT"
+
+          # the same recipe as the release ZIP step above
+          make_zip() {
+            local src="$1" out="$2"
+            find "$src" -print0 | xargs -0r touch --no-dereference --date="@${SOURCE_DATE_EPOCH}"
+            if [[ "$RUNNER_OS" == "Windows" ]]; then
+              ( cd "$src" && mapfile -d '' files < <(find . -mindepth 1 -print0 | LC_ALL=C sort -z) &&
+                7z a -tzip -mx=9 -mtc=off -mta=off -bd -y "$out" "${files[@]}" )
+            else
+              ( cd "$src" && find . -mindepth 1 -print | LC_ALL=C sort | TZ=UTC zip -X -q "$out" -@ )
+            fi
+          }
+
+          # assets and grouped ZIPs share one artifact, so one directory holds both
+          add_file() {
+            local file="$1" dest="$2"
+            if [[ -d "$file" ]]; then
+              echo "::error::release-assets path '$file' names a directory. Give files or globs." >&2
+              exit 1
+            fi
+            if [[ -e "$dest/$(basename "$file")" ]]; then
+              echo "::error::release-assets name '$(basename "$file")' is used twice. Give each asset a unique name, or group the two in one ZIP." >&2
+              exit 1
+            fi
+            cp -p -- "$file" "$dest/"
+          }
+
+          # shortcut: one entry per line, and paths may not contain spaces
+          while IFS= read -r entry; do
+            [[ -z "$entry" ]] && continue
+            if [[ "$entry" != *=* ]]; then
+              mapfile -t matches < <(compgen -G "$entry")
+              if [[ ${#matches[@]} -eq 0 ]]; then
+                echo "::error::release-assets path '$entry' matches no file" >&2
+                exit 1
+              fi
+              for file in "${matches[@]}"; do
+                add_file "$file" "$ASSET_ROOT"
+              done
+              continue
+            fi
+            # one ZIP asset: name.zip=glob [glob…]
+            name="${entry%%=*}"
+            if [[ "$name" != *.zip ]]; then name="$name.zip"; fi
+            if [[ -e "$ASSET_ROOT/$name" ]]; then
+              echo "::error::release-assets name '$name' is used twice. Give each asset a unique name, or group the two in one ZIP." >&2
+              exit 1
+            fi
+            stage="$ASSET_ROOT/.stage"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            for pattern in ${entry#*=}; do
+              mapfile -t matches < <(compgen -G "$pattern")
+              if [[ ${#matches[@]} -eq 0 ]]; then
+                echo "::error::release-assets path '$pattern' in '$name' matches no file" >&2
+                exit 1
+              fi
+              for file in "${matches[@]}"; do
+                add_file "$file" "$stage"
+              done
+            done
+            make_zip "$stage" "$ASSET_ROOT$SEP$name"
+            rm -rf "$stage"
+          done <<< "$RELEASE_ASSETS"
+
+          if [[ -z "$(find "$ASSET_ROOT" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+            echo "::error::release-assets matched no files" >&2
+            exit 1
+          fi
+
+          make_zip "$ASSET_ROOT" "$ASSETS_ZIP"
+          echo "artifact_name=$ASSETS_ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
+          echo "zip_path=$ASSETS_ZIP" >> "$GITHUB_OUTPUT"
+          sha=$(sha256sum --zero -- "$ASSETS_ZIP" | cut -d' ' -f1)
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release assets
+        if: ${{ inputs.release-assets != '' }}
+        id: upload-assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ steps.assets.outputs.artifact_name }}
+          path: ${{ steps.assets.outputs.zip_path }}
+          if-no-files-found: error
+          retention-days: 14
+          archive: false
+
 
   sign:  # separate from build job to avoid in-job signing, e.g. to minimize permissions during build
     needs: build
@@ -276,6 +403,34 @@ jobs:
         run: |
           unzip "$RUNNER_TEMP/$ARTIFACT_NAME" -x "$ARTIFACT_NAME" -d .
 
+      - name: Download release assets
+        if: ${{ inputs.release-assets != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: ${{ runner.temp }}
+          artifact-ids: ${{ needs.build.outputs.assets-artifact-id }}
+          skip-decompress: true
+
+      - name: Verify and extract release assets
+        if: ${{ inputs.release-assets != '' }}
+        id: extract-assets
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          ASSETS_ARTIFACT_NAME: ${{ needs.build.outputs.assets-artifact-name }}
+          ASSETS_SHA256: ${{ needs.build.outputs.assets-sha256 }}
+        run: |
+          echo "$ASSETS_SHA256  $ASSETS_ARTIFACT_NAME" | sha256sum --check --status -
+          ASSETS_DIR="$RUNNER_TEMP/release-assets-${{ github.run_id }}"
+          rm -rf "$ASSETS_DIR"
+          mkdir -p "$ASSETS_DIR"
+          unzip -q "$ASSETS_ARTIFACT_NAME" -d "$ASSETS_DIR"
+          {
+            echo "subjects<<EOF"
+            find "$ASSETS_DIR" -maxdepth 1 -type f | LC_ALL=C sort
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
       - name: Attest release artifact
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
@@ -283,10 +438,11 @@ jobs:
           subject-path: |
             ${{ runner.temp }}/${{ inputs.artifact-name }}
             ${{ inputs.attestation-subject-path }}
+            ${{ steps.extract-assets.outputs.subjects }}
 
 
   deploy:
-    needs: sign
+    needs: [build, sign]
     if: ${{ !inputs.skip-deploy && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-26.04
     permissions:
@@ -309,24 +465,66 @@ jobs:
         run: |
           echo "$ARTIFACT_SHA256  $ARTIFACT_NAME" | sha256sum --check --status -
 
+      - name: Download release assets
+        if: ${{ inputs.release-assets != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: ${{ runner.temp }}
+          artifact-ids: ${{ needs.build.outputs.assets-artifact-id }}
+          skip-decompress: true
+
+      - name: Verify and extract release assets
+        if: ${{ inputs.release-assets != '' }}
+        id: extract-assets
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          ASSETS_ARTIFACT_NAME: ${{ needs.build.outputs.assets-artifact-name }}
+          ASSETS_SHA256: ${{ needs.build.outputs.assets-sha256 }}
+        run: |
+          echo "$ASSETS_SHA256  $ASSETS_ARTIFACT_NAME" | sha256sum --check --status -
+          ASSETS_DIR="$RUNNER_TEMP/release-assets-${{ github.run_id }}"
+          rm -rf "$ASSETS_DIR"
+          mkdir -p "$ASSETS_DIR"
+          unzip -q "$ASSETS_ARTIFACT_NAME" -d "$ASSETS_DIR"
+          echo "dir=$ASSETS_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: List release files
+        id: files
+        shell: bash
+        env:
+          ASSETS_DIR: ${{ steps.extract-assets.outputs.dir }}
+        run: |
+          {
+            echo "list<<EOF"
+            echo "${{ inputs.artifact-name }}"
+            if [[ -n "$ASSETS_DIR" ]]; then
+              find "$ASSETS_DIR" -maxdepth 1 -type f | LC_ALL=C sort
+            fi
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
       - name: Verify provenance attestation
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          RELEASE_FILES: ${{ steps.files.outputs.list }}
         run: |
-          gh attestation verify "$ARTIFACT_NAME" \
-              --deny-self-hosted-runners \
-              --repo "${{ github.repository }}" \
-              --source-digest "${{ github.sha }}" \
-              --signer-workflow "${{ job.workflow_ref }}" \
-              --signer-digest "${{ job.workflow_sha }}"
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            gh attestation verify "$file" \
+                --deny-self-hosted-runners \
+                --repo "${{ github.repository }}" \
+                --source-digest "${{ github.sha }}" \
+                --signer-workflow "${{ job.workflow_ref }}" \
+                --signer-digest "${{ job.workflow_sha }}"
+          done <<< "$RELEASE_FILES"
 
       - name: Draft release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
         with:
           prerelease: ${{ inputs.prerelease }}
           draft: true
-          files: ${{ inputs.artifact-name }}
+          files: ${{ steps.files.outputs.list }}
           body: |-
             [Release attestation](${{ needs.sign.outputs.attestation-url }}).

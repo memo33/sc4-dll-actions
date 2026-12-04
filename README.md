@@ -61,6 +61,9 @@ jobs:
       build-output: build-output
       artifact-name: MyDll-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}.zip
       attestation-subject-path: MyDll.dll
+      release-assets: |
+        build\Release\MyDll.pdb                      # its own asset, next to the ZIP
+        MyDll-setup.zip=build\Setup\MyDll-Setup.exe  # a group becomes an extra ZIP asset
     permissions:
       id-token: write                # for attestation and deployment
       attestations: write            # for attestation
@@ -137,6 +140,7 @@ The specific runner image version and included software versions are logged at t
 | `install-msbuild` | `false` | Whether to install MSBuild. Intended for Windows builds. |
 | `install-cmake` | `false` | Whether to install a more recent CMake than the one pre-installed on the runner. |
 | `xwin-path` | Empty | Optional path for Windows SDK headers, passed to `setup-xwin` on Linux. An empty value skips xwin setup. |
+| `release-assets` | Empty | Extra files to publish along with the release, one entry per line. A path or glob publishes every match as a release asset of its own, next to the ZIP. The form `name.zip=glob [glob…]` groups its matches into one ZIP and publishes that ZIP. The attestation covers every asset as it covers the ZIP. Use this for build output that does not belong in the release ZIP, for example the debug symbols of a DLL: `build\Release\MyDll.pdb`. The build fails if a path matches no file, if two assets share a name, or if a path names a directory. |
 | `install-dbpf-cli` | `false` | Whether to install [DBPF CLI tools](https://github.com/memo33/dbpf-grep) for creating or manipulating dat files. |
 | `build-shell` | `pwsh` on Windows; else `bash` | Shell used to run `build-script`: `bash` or `pwsh`. |
 | `skip-sign` | `false` | When `true`, skips the sign job, e.g. on pre-releases. Set this for all tags without release. For example:<br>`${{ contains(github.ref_name, '-') }}` |
@@ -154,5 +158,6 @@ These are reusable-workflow outputs, available to the calling workflow through `
 | `artifact-id` | ID of the uploaded Actions artifact after the signing job. |
 | `artifact-sha256` | SHA-256 digest of the final ZIP artifact. |
 | `attestation-url` | URL of the artifact's provenance attestation. |
+| `release-assets-artifact-id` | ID of the Actions artifact that carries the files of `release-assets`. Empty when `release-assets` is empty. |
 
 Signing and deployment run only for tagged builds. Consequently, these outputs are empty when the caller runs on a branch or another non-tag ref.
