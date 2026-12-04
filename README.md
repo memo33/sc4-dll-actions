@@ -158,6 +158,7 @@ These are reusable-workflow outputs, available to the calling workflow through `
 | `artifact-id` | ID of the uploaded Actions artifact after the signing job. |
 | `artifact-sha256` | SHA-256 digest of the final ZIP artifact. |
 | `attestation-url` | URL of the artifact's provenance attestation. |
+| `unsigned-artifact-id` | ID of the Actions artifact uploaded during the build job. |
 | `release-assets-artifact-id` | ID of the Actions artifact that carries the files of `release-assets`. Empty when `release-assets` is empty. |
 
 Signing and deployment run only for tagged builds. Consequently, these outputs are empty when the caller runs on a branch or another non-tag ref.

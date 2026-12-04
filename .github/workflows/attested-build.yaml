@@ -94,6 +94,9 @@ on:
       attestation-url:
         description: URL of the attestation for the artifact
         value: ${{ jobs.sign.outputs.attestation-url }}
+      unsigned-artifact-id:
+        description: ID of the built artifact, before attestation
+        value: ${{ jobs.build.outputs.unsigned-artifact-id }}
       release-assets-artifact-id:
         description: ID of the artifact that carries the files of release-assets; empty when release-assets is empty
         value: ${{ jobs.build.outputs.assets-artifact-id }}
